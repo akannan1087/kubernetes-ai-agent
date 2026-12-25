@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 
@@ -77,6 +78,66 @@ def list_pods():
     return sorted(rows, key=lambda p: (p["ready"], p["pod"]))
 
 
+def controller_owner(metadata, kind):
+    return next((o for o in metadata.get("ownerReferences", [])
+                 if o.get("kind") == kind and o.get("controller") is True), {})
+
+
+def verified_deployment(metadata, app):
+    """Read the controller chain; do not infer a deployment from a pod name."""
+    rs = controller_owner(metadata, "ReplicaSet")
+    if not valid_pod(rs.get("name")):
+        return None
+    try:
+        rs_meta = json.loads(kubectl("get", "replicaset", rs["name"],
+                                     "-o", "json"))["metadata"]
+        if not rs.get("uid") or rs_meta.get("uid") != rs["uid"]:
+            return None
+        owner = controller_owner(rs_meta, "Deployment")
+        if owner.get("name") != app or app not in ALLOWED_APPS:
+            return None
+        dep = json.loads(kubectl("get", "deployment", app, "-o", "json"))
+        if not owner.get("uid") or dep["metadata"].get("uid") != owner["uid"]:
+            return None
+        return app
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        # Pod diagnosis remains available if read access to controllers is denied.
+        return None
+
+
+def manual_commands(investigation):
+    """Generate display-only, shell-quoted commands from verified lab evidence."""
+    status = investigation.status
+    context = status.get("context")
+    pod = status.get("pod")
+    if not context or not valid_pod(pod):
+        return [], []
+    prefix = shlex.join(["kubectl", "--context", context, "-n", NAMESPACE])
+    deployment = status.get("deployment")
+    error_line = "ERROR: APP_MODE must be set to ready"
+    fix = []
+    validation = [
+        f"{prefix} get pod {pod}",
+        f"{prefix} logs {pod} -c {CONTAINER} --tail=100",
+    ]
+    # Only the deliberately broken lab deployment has this supported repair.
+    # The exact log signature must be a standalone line, not arbitrary log instructions.
+    if (deployment == "ai-lab03" and status.get("ready") is False
+            and status.get("phase") == "Running"
+            and not status.get("terminating")
+            and status.get("reason") in {"CrashLoopBackOff", "Error"}
+            and all(tool in investigation.activity for tool in
+                    ("get_pod_status", "get_pod_events", "get_container_logs"))
+            and error_line in {line.strip() for line in investigation.logs.splitlines()}):
+        fix = [f"{prefix} set env deployment/{deployment} --containers={CONTAINER} APP_MODE=ready"]
+        validation = [
+            f"{prefix} rollout status deployment/{deployment} --timeout=120s",
+            f"{prefix} get pods -l app={deployment}",
+            f"{prefix} logs deployment/{deployment} -c {CONTAINER} --tail=100",
+        ]
+    return fix, validation
+
+
 def report_error(ctx, error):
     message = str(error) if isinstance(error, RuntimeError) else "Unexpected Kubernetes response."
     ctx.context.errors.append(message)
@@ -90,7 +151,8 @@ def _read_pod_status(ctx: RunContextWrapper[Investigation]) -> str:
         if not valid_pod(pod):
             raise RuntimeError("Invalid pod name.")
         data = json.loads(kubectl("get", "pod", pod, "-o", "json"))
-        if data["metadata"].get("labels", {}).get("app") not in ALLOWED_APPS:
+        app = data["metadata"].get("labels", {}).get("app")
+        if app not in ALLOWED_APPS:
             raise RuntimeError("Only AI Lab 03 pods can be investigated.")
         state = next((c for c in data["status"].get("containerStatuses", [])
                       if c.get("name") == CONTAINER), {})
@@ -98,10 +160,13 @@ def _read_pod_status(ctx: RunContextWrapper[Investigation]) -> str:
         key = next(iter(current), "unknown")
         detail = current.get(key, {})
         ctx.context.status = {
-            "pod": pod, "phase": data["status"].get("phase", "Unknown"),
+            "pod": pod, "context": os.getenv("KUBE_CONTEXT", "").strip(),
+            "deployment": verified_deployment(data["metadata"], app),
+            "phase": data["status"].get("phase", "Unknown"),
             "container_state": key,
             "reason": detail.get("reason", key),
-            "ready": bool(state.get("ready")),
+            "ready": bool(state.get("ready")) and not data["metadata"].get("deletionTimestamp"),
+            "terminating": bool(data["metadata"].get("deletionTimestamp")),
             "restarts": state.get("restartCount", 0),
             "last_exit_code": state.get("lastState", {}).get("terminated", {}).get("exitCode"),
             "uid": data["metadata"]["uid"]

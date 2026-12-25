@@ -6,7 +6,7 @@ import streamlit as st
 from agents import Runner, set_tracing_disabled, OpenAIResponsesModel
 from openai import AsyncOpenAI
 from agent import agent
-from kube_tools import Investigation, list_pods, NAMESPACE
+from kube_tools import Investigation, list_pods, manual_commands, NAMESPACE
 
 st.set_page_config(page_title="CoachDevOps Kubernetes AI Agent",
                    page_icon="☸️", layout="wide")
@@ -152,6 +152,24 @@ if "investigation" in st.session_state:
         with st.container(border=True):
             st.subheader("AI troubleshooting report")
             st.markdown(st.session_state.report)
+    fix, validation = manual_commands(i)
+    with st.container(border=True):
+        st.subheader("Recommended fix — manual commands")
+        if fix:
+            st.warning("Review the evidence and target before running this in your terminal. The agent never applies changes.")
+            st.code("\n".join(fix), language="bash")
+            st.caption("This rollout replaces the failing pod. The healthy comparison deployment is unchanged.")
+        elif status.get("phase") == "Running" and status.get("ready"):
+            st.success("No remediation needed.")
+        else:
+            st.info("No verified repair command is available. Inspect the evidence and verify the workload owner first.")
+        if validation:
+            st.subheader("Validation — manual commands")
+            st.code("\n".join(validation), language="bash")
+            if fix:
+                st.caption("Expected: rollout succeeds, replacement pod is Running and Ready, and logs show Application started successfully. Refresh pods, select the new pod and investigate again.")
+            else:
+                st.caption("Check readiness, restart count and recent logs; refresh the inventory before investigating again.")
     with st.expander("Inspect actual Kubernetes evidence"):
         status_tab, events_tab, logs_tab = st.tabs(["Status", "Events", "Logs"])
         with status_tab:
